@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { getClientKey, isRateLimited, parseContactForm, renderTemplate } from '../../../../lib/contactForm'
 const fs = require('fs');
 const { promisify } = require('util');
 const readFile = promisify(fs.readFile);
@@ -10,7 +11,7 @@ const template_path = path.join(process.cwd(), 'public/mail-templates/');
  
 export async function POST(request: NextRequest) {
     try {
-        const formData: any = await request.json();
+        const body: any = await request.json();
 
         // Extract request metadata for logging and email
         const ipAddress = request.headers.get('x-forwarded-for')?.split(',')[0] ||
@@ -19,25 +20,35 @@ export async function POST(request: NextRequest) {
         const userAgent = request.headers.get('user-agent') || 'unknown';
         const submissionTimestamp = new Date().toISOString();
 
-        if (!formData || !formData.email || !formData.subject || !formData.message) {
+        if (!body || !body.email || !body.subject || !body.message) {
             return NextResponse.json({ status: "error", message: "formdata missing" })
         }
 
         // Bot protection: Honeypot field check
-        if (formData.honeypot && formData.honeypot.trim() !== '') {
+        if (body.honeypot && String(body.honeypot).trim() !== '') {
             console.log(`Bot detected: honeypot field filled | IP: ${ipAddress} | User-Agent: ${userAgent} | Time: ${submissionTimestamp}`);
             return NextResponse.json({ status: "error", message: "invalid submission" })
         }
 
         // Bot protection: Time-based validation (minimum 3 seconds)
-        if (formData.formLoadTime) {
-            const submissionTime = Date.now();
-            const timeDiff = (submissionTime - formData.formLoadTime) / 1000; // Convert to seconds
+        // The form always sends formLoadTime, so a missing or invalid value counts as a bot too.
+        const timeDiff = typeof body.formLoadTime === 'number' && body.formLoadTime > 0
+            ? (Date.now() - body.formLoadTime) / 1000 // Convert to seconds
+            : 0;
 
-            if (timeDiff < 3) {
-                console.log(`Bot detected: form submitted too quickly (${timeDiff.toFixed(2)}s) | IP: ${ipAddress} | User-Agent: ${userAgent} | Time: ${submissionTimestamp}`);
-                return NextResponse.json({ status: "error", message: "invalid submission" })
-            }
+        if (timeDiff < 3) {
+            console.log(`Bot detected: form submitted too quickly (${timeDiff.toFixed(2)}s) | IP: ${ipAddress} | User-Agent: ${userAgent} | Time: ${submissionTimestamp}`);
+            return NextResponse.json({ status: "error", message: "invalid submission" })
+        }
+
+        const formData = parseContactForm(body);
+        if (!formData) {
+            return NextResponse.json({ status: "error", message: "invalid submission" })
+        }
+
+        if (isRateLimited(getClientKey(request.headers))) {
+            console.log(`Rate limit reached | IP: ${ipAddress} | User-Agent: ${userAgent} | Time: ${submissionTimestamp}`);
+            return NextResponse.json({ status: "error", message: "too many requests, please try again later" }, { status: 429 })
         }
 
         const smtpHost = process.env.MAIL_SMTP_HOST
@@ -46,7 +57,13 @@ export async function POST(request: NextRequest) {
         const smtpPassword =  process.env.MAIL_PASSWORD
 
         if (smtpHost == undefined || smtpPort == undefined || smtpUser == undefined || smtpPassword == undefined) {
-            throw Error("SMTP configuration not properly set. host=" + smtpHost + " port=" + smtpPort + " user=" + smtpUser + " password=" + smtpPassword)
+            const missing = Object.entries({
+                MAIL_SMTP_HOST: smtpHost,
+                MAIL_SMTP_PORT: smtpPort,
+                MAIL_ADRESS: smtpUser,
+                MAIL_PASSWORD: smtpPassword,
+            }).filter(([, value]) => value == undefined).map(([name]) => name);
+            throw Error("SMTP configuration not properly set. Missing: " + missing.join(", "))
         }
     
         const clientMail = await rewriteMailContent({ file: template_path + "contact-form-user", email: formData.email, subject: formData.subject, message: formData.message });
@@ -110,17 +127,15 @@ async function rewriteMailContent({ file, email, subject, message, ipAddress, us
     userAgent?: string,
     timestamp?: string
 }): Promise<any> {
-    let content = await readFile(file + ".html", 'utf8');
-    if (content !== null) {
-        content = content.replace("{EMAIL-ADRESS}", email);
-        content = content.replace("{SUBJECT}", subject);
-        content = content.replace("{MESSAGE}", message);
+    const content: string = await readFile(file + ".html", 'utf8');
 
-        // Replace optional metadata fields (for team email)
-        if (ipAddress) content = content.replace("{IP-ADDRESS}", ipAddress);
-        if (userAgent) content = content.replace("{USER-AGENT}", userAgent);
-        if (timestamp) content = content.replace("{TIMESTAMP}", timestamp);
-
-        return content;
-    }
+    return renderTemplate(content, {
+        "EMAIL-ADRESS": email,
+        "SUBJECT": subject,
+        "MESSAGE": message,
+        // Optional metadata fields (for team email)
+        "IP-ADDRESS": ipAddress,
+        "USER-AGENT": userAgent,
+        "TIMESTAMP": timestamp,
+    });
 };
